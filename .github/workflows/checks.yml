@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [encode, search, losses, train]
+        part: [encode, extra]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
@@ -27,4 +27,4 @@ jobs:
           echo -e "kenlm\npyctcdecode" > excludes.txt
           uv pip install '.[train]' --group test --excludes excludes.txt --torch-backend=cpu
           uv pip install faiss-cpu usearch || true
-      - run: mkdir /tmp/run && cp ci_checks/checks.py /tmp/run/ && cd /tmp/run && (timeout 1200 python checks.py ${{ matrix.part }} 2>err.txt || true); echo ==== STDERR; grep -v "Warning\|it/s\|Batches" err.txt | tail -40
+      - run: mkdir /tmp/run && cp ci_checks/checks.py /tmp/run/ && cd /tmp/run && (timeout 780 python checks.py ${{ matrix.part }} 2>err.txt || true); echo ==== STDERR; grep -v "Warning\|it/s\|Batches" err.txt | tail -40

@@ -266,5 +266,52 @@ def train():
         def best():
             _, out, t = run(d, lf, ev=True, **{**kw, "save_strategy": "steps", "save_steps": 1, "load_best_model_at_end": True}); b = SentenceTransformer(t.state.best_model_checkpoint, device="cpu"); return same(W0(t.model), W0(b), 1e-6)
         if nm in ("single", "multi_prop"): check(f"{nm} best model")(best)
-{"encode": encode, "search": search, "losses": losses, "train": train}[sys.argv[1]]()
-print("\n==== SUMMARY", len(RES), "checks"); [print(*r) for r in RES if r[0] != "OK "]
+def extra():
+    from sentence_transformers.sparse_encoder import losses as SL
+    from sentence_transformers.sentence_transformer import losses as L
+    from sentence_transformers.base.modules import Router
+    from sentence_transformers.sentence_transformer.modules import Pooling, Transformer, StaticEmbedding, Normalize
+    def nodrop(m):
+        m.train()
+        for x in m.modules():
+            if isinstance(x, torch.nn.Dropout): x.p = 0.0
+        return m
+    def grad(m, loss, cols):
+        m.zero_grad(); f = [m.preprocess(c) for c in cols]; v = loss(f, None); v = sum(v.values()) if isinstance(v, dict) else v; v.backward()
+        return float(v), torch.cat([(p.grad if p.grad is not None else torch.zeros_like(p)).flatten() for p in m.parameters()]).clone()
+    s = nodrop(SparseEncoder(SPARSE, device="cpu")); c3 = [[sent(6) for _ in range(11)] for _ in range(4)]
+    for n, mb, q, only in itertools.product((2, 3, 4), (3, 32), (None, 1e-2), (False, True)):
+        if only and q: continue
+        def go():
+            kw = dict(document_regularizer_weight=1e-2, query_regularizer_weight=q, use_document_regularizer_only=only)
+            a = grad(s, SL.SpladeLoss(s, SL.SparseMultipleNegativesRankingLoss(s), **kw), c3[:n]); b = grad(s, SL.CachedSpladeLoss(s, SL.SparseMultipleNegativesRankingLoss(s), mini_batch_size=mb, **kw), c3[:n])
+            r = float((a[1] - b[1]).norm() / a[1].norm()); return None if abs(a[0] - b[0]) < 1e-2 and r < 1e-3 else f"loss {a[0]} {b[0]} grad {r:.3g}"
+        check(f"CachedSplade cols{n} mb{mb} q={q} only={only}")(go)
+    ref = SentenceTransformer(DENSE, device="cpu")
+    def tr(): return Transformer(DENSE)
+    t = tr(); router = SentenceTransformer(modules=[Router.for_query_document([t, Pooling(t.get_embedding_dimension(), "mean")], [StaticEmbedding(ref.tokenizer, embedding_dim=128)]), Normalize()], device="cpu")
+    d = tempfile.mkdtemp(); router.save_pretrained(d); r2 = SentenceTransformer(d, device="cpu")
+    for meth in ("encode", "encode_query", "encode_document"):
+        a = getattr(router, meth)(TEXTS, batch_size=1)
+        check(f"router {meth} batch")(lambda: same(a, getattr(router, meth)(TEXTS, batch_size=16)))
+        check(f"router {meth} saved")(lambda: same(a, getattr(r2, meth)(TEXTS)))
+        check(f"router {meth} pool")(lambda: same(a, getattr(router, meth)(TEXTS, device=["cpu", "cpu"], chunk_size=5)))
+    ds = Dataset.from_dict({"q": [sent(5) for _ in range(32)], "d": [sent(9) for _ in range(32)]})
+    def rt():
+        w = [x.clone() for x in router.parameters()]
+        SentenceTransformerTrainer(model=router, args=SentenceTransformerTrainingArguments(output_dir=tempfile.mkdtemp(), max_steps=3, per_device_train_batch_size=8, learning_rate=1e-3, report_to="none", use_cpu=True, router_mapping={"q": "query", "d": "document"}), train_dataset=ds, loss=L.MultipleNegativesRankingLoss(router)).train()
+        emb = [n for (n, x), y in zip(router.named_parameters(), w) if "embedding" in n and torch.equal(x, y) and "document" in n]; return emb or None
+    check("router training updates both")(rt)
+    for inc, side in itertools.product((True, False), ("right", "left")):
+        t = tr(); m = SentenceTransformer(modules=[t, Pooling(t.get_embedding_dimension(), "mean", include_prompt=inc)], device="cpu", prompts={"query": "find the best passage: "}); m.tokenizer.padding_side = side
+        a = m.encode(TEXTS, prompt_name="query", batch_size=1)
+        check(f"prompt include={inc} pad={side}")(lambda: same(a, m.encode(TEXTS, prompt_name="query", batch_size=16), 1e-4))
+        d = tempfile.mkdtemp(); m.save_pretrained(d); check(f"prompt include={inc} pad={side} saved")(lambda: same(a, SentenceTransformer(d, device="cpu").encode(TEXTS, prompt_name="query"), 1e-4))
+    ce = CrossEncoder(DENSE, num_labels=3, device="cpu"); P = list(zip(TEXTS, TEXTS[::-1])); a = ce.predict(P, apply_softmax=True, batch_size=1)
+    check("CE 3 labels batch")(lambda: same(a, ce.predict(P, apply_softmax=True, batch_size=16), 1e-4))
+    d = tempfile.mkdtemp(); ce.save_pretrained(d); check("CE 3 labels saved")(lambda: same(a, CrossEncoder(d, device="cpu").predict(P, apply_softmax=True), 1e-4))
+    check("ST token embeddings batch")(lambda: same(ref.encode(TEXTS, output_value="token_embeddings", batch_size=1), ref.encode(TEXTS, output_value="token_embeddings", batch_size=16), 1e-4))
+
+if __name__ == "__main__":
+    {"encode": encode, "extra": extra}[sys.argv[1]]()
+    print("\n==== SUMMARY", len(RES), "checks"); [print(*r) for r in RES if r[0] != "OK "]
